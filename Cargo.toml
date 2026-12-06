@@ -1,6 +1,6 @@
 [package]
 name = "cpmenu"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.99"
 description = "Cyberpunk 2077 quickhack-style Start menu replacement for Windows: apps, files, calculator, web search and plugins in one small exe"

@@ -18,7 +18,7 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{GetCurrentProcess, INFINITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_MENU,
-    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT,
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F4, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT,
     VK_OEM_COMMA, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::HiDpi::{
@@ -381,6 +381,11 @@ fn held_modifiers() -> u32 {
         .into_iter()
         .filter(|&(vk, _)| down(vk))
         .fold(0, |mods, (_, flag)| mods | flag)
+}
+
+/// Alt+F4: the system closes the focused window. The menu hides instead of ending the process.
+fn is_close_key(vk: u16, mods: u32) -> bool {
+    vk == VK_F4.0 && mods & MOD_ALT != 0
 }
 
 /// One entry per visible panel line: true for a settings row, false for a section heading.
@@ -1527,7 +1532,7 @@ fn run_power(hwnd: HWND, action: Action) {
     POWER_SEQ.set(None);
     // Hide first: the menu must not be on screen when the session locks or sleeps.
     unsafe { hide(hwnd) };
-    action.run();
+    action.run(hwnd);
 }
 
 /// Presses a power button: the window grows over the whole monitor and glitches; the action then
@@ -2319,6 +2324,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 LRESULT(0)
             }
+            // Alt+F4 and End Task ask the window to close. The menu only hides: Command::Quit
+            // destroys the window directly, so the process can still be stopped on purpose.
+            WM_CLOSE => {
+                if IsWindowVisible(hwnd).as_bool() {
+                    hide(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_SYSCOMMAND if wparam.0 & 0xFFF0 == SC_CLOSE as usize => {
+                if IsWindowVisible(hwnd).as_bool() {
+                    hide(hwnd);
+                }
+                LRESULT(0)
+            }
             WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
                 if IsWindowVisible(hwnd).as_bool() {
                     LAST_DEACTIVATE_HIDE.store(GetTickCount64(), Ordering::Relaxed);
@@ -2386,7 +2405,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_SYSKEYDOWN => {
                 // Alt+<key> arrives as a system key; only the hotkey capture wants it.
-                if capture_press(hwnd, wparam.0 as u16, held_modifiers()) {
+                let mods = held_modifiers();
+                if capture_press(hwnd, wparam.0 as u16, mods) {
+                    return LRESULT(0);
+                }
+                // Swallowed before DefWindowProc turns it into SC_CLOSE.
+                if is_close_key(wparam.0 as u16, mods) {
+                    if IsWindowVisible(hwnd).as_bool() {
+                        hide(hwnd);
+                    }
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2715,5 +2742,54 @@ mod tests {
         assert!(is_settings_key(VK_OEM_COMMA.0, true));
         assert!(!is_settings_key(VK_OEM_COMMA.0, false), "a bare comma is typed into the query");
         assert!(!is_settings_key(VK_TAB.0, true));
+    }
+
+    #[test]
+    fn alt_f4_is_a_close_key_only_with_alt() {
+        assert!(is_close_key(VK_F4.0, MOD_ALT));
+        assert!(is_close_key(VK_F4.0, MOD_ALT | MOD_SHIFT));
+        assert!(!is_close_key(VK_F4.0, 0), "F4 alone is not a close");
+        assert!(!is_close_key(VK_F4.0, MOD_CONTROL), "Ctrl+F4 is not a close");
+        assert!(!is_close_key(VK_F2.0, MOD_ALT));
+    }
+
+    /// Creates the real window class and checks the close paths on live messages: Alt+F4 (SC_CLOSE)
+    /// and End Task (WM_CLOSE) must leave the window alive; the quit command still destroys it.
+    #[test]
+    fn close_requests_hide_the_menu_and_never_destroy_it() {
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap().into();
+            let class = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance,
+                lpszClassName: w!("cpmenu-close-test"),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&class);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("cpmenu-close-test"),
+                w!("cpmenu-close-test"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+            .unwrap();
+
+            SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_CLOSE as usize)), Some(LPARAM(0)));
+            assert!(IsWindow(Some(hwnd)).as_bool(), "Alt+F4 (SC_CLOSE) must not destroy the menu");
+            SendMessageW(hwnd, WM_CLOSE, None, Some(LPARAM(0)));
+            assert!(IsWindow(Some(hwnd)).as_bool(), "End Task (WM_CLOSE) must not destroy the menu");
+
+            let _ = DestroyWindow(hwnd);
+            assert!(!IsWindow(Some(hwnd)).as_bool(), "the quit command still closes the menu");
+        }
     }
 }
